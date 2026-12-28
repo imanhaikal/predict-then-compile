@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+- Strict validation rejects a `policy_id` that isn't a string, such as `[payments]` or `2`,
+  instead of turning it into text. `strict=False` keeps the old behavior (#100).
 - Show `predict-then-compile diff` in the README policy diff examples (#82).
 - Reject duplicate JSON keys, missing required fields and unknown fields in GitHub Action records (#77).
 - Expose `predict-then-compile diff` as a CLI subcommand alongside `predict-then-compile-diff` (#75).

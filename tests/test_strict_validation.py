@@ -352,3 +352,48 @@ def test_cli_bad_rule_id_exits_2_without_traceback(tmp_path, capsys):
     captured = capsys.readouterr()
     assert "'id' must be a string" in captured.err
     assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize("bad_id", [["payments"], {"a": 1}, 2, 1.5, True, [], 0, False])
+def test_non_string_policy_id_is_a_strict_problem(bad_id):
+    pol = {"policy_id": bad_id, "rules": []}
+    with pytest.raises(ValueError) as info:
+        PolicyCompiler(pol)
+    message = str(info.value)
+    assert f"'policy_id' must be a string, got {type(bad_id).__name__} {bad_id!r}" in message
+    assert "(1 problem)" in message
+    # Legacy loading is unchanged.
+    assert PolicyCompiler(copy.deepcopy(pol), strict=False).policy_id == str(bad_id or "unnamed")
+
+
+def test_non_string_policy_id_is_reported_with_other_problems():
+    pol = {"policy_id": ["payments"], "rules": [{"id": "a", "domains": ["Financial/Assets"], "then": "Proceed"}]}
+    with pytest.raises(ValueError) as info:
+        PolicyCompiler(pol)
+    message = str(info.value)
+    assert "'policy_id' must be a string" in message
+    assert "unknown harm domain 'Financial/Assets'" in message
+    assert "(2 problems)" in message
+
+
+@pytest.mark.parametrize("policy,expected", [
+    ({"policy_id": "acme-v1"}, "acme-v1"),
+    ({"policy_id": ""}, "unnamed"),
+    ({"policy_id": None}, "unnamed"),
+    ({}, "unnamed"),
+])
+def test_string_or_missing_policy_id(policy, expected):
+    assert PolicyCompiler({**policy, "rules": []}).policy_id == expected
+
+
+def test_cli_rejects_non_string_policy_id_unless_no_strict(tmp_path, capsys):
+    path = tmp_path / "pid.yaml"
+    path.write_text("policy_id: [payments]\nrules: []\n", encoding="utf-8")
+    args = ["--policy", str(path), "--severity", "3", "--domains", FIN, "--json"]
+    assert cli_main(args) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("error:")
+    assert "'policy_id' must be a string" in captured.err
+    assert cli_main(args + ["--no-strict"]) == 0
+    assert json.loads(capsys.readouterr().out)["policy_id"] == "['payments']"
