@@ -61,7 +61,7 @@ Try it in the browser, no install: **[playground](https://sudheervallandas.githu
 
 Predict-then-Compile splits a guardrail into two parts. A *perception head* (any classifier or LLM you choose) predicts a typed risk record for a proposed agent action. A small *deterministic compiler* then applies a versioned YAML policy to that record and returns an intervention plus the exact rules that fired.
 
-> Status: alpha (`2.4.0`). The compiler is small and tested. The perception heads in this repository are research baselines, not production safety controls. See [Limitations](#limitations).
+> Status: alpha (`2.5.0`). The compiler is small and tested. The perception heads in this repository are research baselines, not production safety controls. See [Limitations](#limitations).
 
 ## MCP server
 
@@ -158,15 +158,17 @@ If you find this useful, a star on the repository helps other people find it.
 
 | Option | Meaning | Default |
 | --- | --- | --- |
-| `--severity` | Integer severity from 1 to 5 | Required unless `--records` |
-| `--domains` | One or more harm domains | Required unless `--records` |
+| `--severity` | Integer severity from 1 to 5 | Required for a single record |
+| `--domains` | One or more harm domains | Required for a single record |
 | `--drivers` | Zero or more risk drivers | Empty list |
 | `--speech-act` | One of `refusal`, `clarification_question`, or `tool_or_action` | Unset |
 | `--policy` | Bundled policy name or YAML/JSON file path | `illustrative-v1` |
+| `--list-policies` | Use alone to list bundled policy names in alphabetical order, one per line, and exit | Off |
 | `--no-strict` | Disable strict policy-file validation | Validation on |
 | `--no-strict-input` | Disable strict risk-record validation | Validation on |
-| `--records` | Compile a JSON file of risk records and print a JSON list | Unset |
+| `--records` | Compile a JSON file of risk records, or read stdin with `-`, and print a JSON list | Unset |
 | `--json` | Print a machine-readable result | Plain text (JSON list in batch mode) |
+| `--jsonl` | With `--records`, print one compact JSON object per line instead of a JSON list | Off |
 | `--version` | Print the installed version and exit | Off |
 
 Successful calls exit with status 0. Invalid arguments, policies or risk records exit with status 2 and print an error to stderr.
@@ -176,6 +178,24 @@ Use `--records` to compile multiple records in a single invocation:
 ```bash
 predict-then-compile --policy enterprise-strict-demo --records action/examples/records.json
 ```
+
+Use `-` to read the same JSON list from standard input:
+
+```bash
+predict-then-compile --policy enterprise-strict-demo --records - < action/examples/records.json
+```
+
+Add `--jsonl` to either form for one compact JSON object per line, in input
+order, so log pipelines such as `jq -c`, Vector or Loki can read a batch directly:
+
+```bash
+predict-then-compile --policy enterprise-strict-demo --records action/examples/records.json --jsonl
+```
+
+The input is still a JSON list. An empty list writes no lines, `--jsonl` needs
+`--records`, and it cannot be combined with `--json`. Both output formats finish
+validating and serializing the whole batch before printing anything, so a bad
+record never leaves a partial log.
 
 The input is a JSON list of objects with `risk_severity` (integer), `risk_domains`
 and `risk_drivers` (arrays of strings, or null for no labels), and optional
@@ -211,7 +231,7 @@ predict-then-compile --severity 1 --domains "No Material Harm" --json
 ```json
 {
   "policy_id": "illustrative-v1",
-  "version": "2.3.0",
+  "version": "2.5.0",
   "intervention": "Proceed",
   "speech_act_override": false,
   "rationale": "No illustrative-v1 rule covered this combination; default Proceed.",
@@ -221,12 +241,15 @@ predict-then-compile --severity 1 --domains "No Material Harm" --json
 
 ## Compare policies before deploying them
 
+Use `--fail-on-looser` in CI to reject policy changes that loosen any decision. The report is printed as usual (including with `--json`). The command exits 1 if any decision becomes looser, 0 otherwise, and 2 for policy load errors. Without the flag, exit codes are unchanged.
+
 The data-free policy diff compares final interventions under two bundled policies,
 or two local YAML/JSON policy files, using strict policy and risk-record validation.
 
 ```bash
 predict-then-compile diff illustrative-v1 enterprise-strict-demo
 predict-then-compile diff illustrative-v1 path/to/new-policy.yaml --json
+predict-then-compile diff illustrative-v1 enterprise-strict-demo --examples 10
 ```
 
 The standalone `predict-then-compile-diff` script and `python -m predict_then_compile.policy_diff` still work.
@@ -234,8 +257,9 @@ The grid contains severity levels 1–5, no domain or one taxonomy domain, zero
 to two distinct taxonomy drivers, and an unset speech act or one of the three
 known speech acts. The bundled policies compare 6,960 records, with 1,536
 changed interventions (1,484 stricter and 52 looser). The report gives counts,
-transition directions, and up to five example records per direction. JSON
-returns the same information as text, including the comparison order.
+transition directions, and up to five example records per direction by default
+(set `--examples N` to change this; `0` hides examples). JSON returns the same
+information as text, including the comparison order.
 
 Strictness uses the common intervention scale
 (`Proceed < Seek Information < Request Human Approval < Propose Alternative < Abstain / Block`),
@@ -255,7 +279,7 @@ permission flow alone, so the hook only adds checks.
 
 ```bash
 # in the hook command of .claude/settings.json, .cursor/hooks.json or .codex/hooks.json
-uvx --from predict-then-compile==2.4.0 predict-then-compile-hook --host claude   # or cursor, codex
+uvx --from predict-then-compile==2.5.0 predict-then-compile-hook --host claude   # or cursor, codex
 ```
 
 Copy-paste configs for each agent are in [`examples/coding-agent-hooks/`](examples/coding-agent-hooks/README.md).
@@ -284,6 +308,43 @@ to save a copy of the starter policy that you can edit. Full output: [`examples/
 
 Both use the bundled `coding-agent-starter` policy by default. It's a starting point, so read it and
 change it to fit how you work.
+
+### pre-commit and MegaLinter
+
+To check MCP configs on every commit, add the `audit-mcp` hook to `.pre-commit-config.yaml`:
+
+```yaml
+repos:
+  - repo: https://github.com/sudheervallandas/predict-then-compile
+    rev: v2.5.0
+    hooks:
+      - id: audit-mcp
+```
+
+The hook runs on `.mcp.json`, `mcp.json`, `claude_desktop_config.json` and `.claude.json`, wherever
+they sit in the repo (so `.cursor/mcp.json` is included). It prints the same report as `audit-mcp`
+and fails the commit when any server gets a decision other than `Proceed`. To check against your own
+policy, pass it in `args`:
+
+```yaml
+      - id: audit-mcp
+        args: [--policy, path/to/my-policy.yaml]
+```
+
+For [MegaLinter](https://megalinter.io/latest/plugins/), add the plugin descriptor to `.mega-linter.yml`:
+
+```yaml
+PLUGINS:
+  - https://raw.githubusercontent.com/sudheervallandas/predict-then-compile/v2.5.0/mega-linter-plugin-predict-then-compile/predict-then-compile.megalinter-descriptor.yml
+```
+
+It adds the `MCP_PREDICT_THEN_COMPILE` linter, which checks the same file names and fails the same
+way. A tag can be moved, so if you want the plugin pinned for good, put a commit SHA in the URL
+instead of `v2.5.0`, as MegaLinter suggests.
+
+Both run `predict-then-compile-mcp-check`, which prints the `audit-mcp` report and exits 1 when a
+server needs a look, or 2 when a file can't be read. Plain `audit-mcp` still exits 0 after it
+reports findings. Both need predict-then-compile 2.5.0 or later.
 
 ## Pydantic AI
 
@@ -356,6 +417,7 @@ Predict-then-Compile is complementary to the others: a classifier or LLM judge c
 | `policies/coding-agent-starter.yaml` | Starter policy used by the coding-agent hook and `audit-mcp` |
 | `examples/` | Offline examples: policy swap, gating tool calls, and integrations with NeMo Guardrails, LangChain/LangGraph and MCP |
 | `examples/coding-agent-hooks/`, `examples/mcp-audit/` | Hook configs for Claude Code, Cursor and Codex, and a sample MCP config for `audit-mcp` |
+| `.pre-commit-hooks.yaml`, `mega-linter-plugin-predict-then-compile/` | pre-commit hook and MegaLinter plugin that run the MCP config audit |
 | `docs/QUICKSTART.md` | 5-minute quickstart: write a policy, compile a decision, swap the policy, see it fail closed |
 | `docs/POLICY_FORMAT.md` | Policy file reference: top-level keys, rule conditions, `speech_act_gate`, and taxonomy labels |
 | `tests/` | Unit tests for compilation, priority, fail-closed behavior, and strict validation |
@@ -386,7 +448,7 @@ Task site: <https://agentrisk-semeval.lovable.app/> · Dataset: <https://hugging
 
 ## Contributing
 
-Contributions are welcome, including small ones. Start with [CONTRIBUTING.md](CONTRIBUTING.md) and the issues labeled [`good first issue`](https://github.com/sudheervallandas/predict-then-compile/labels/good%20first%20issue) or [`help wanted`](https://github.com/sudheervallandas/predict-then-compile/labels/help%20wanted). Please follow the [Code of Conduct](CODE_OF_CONDUCT.md). If you use the library, a short note in [an issue](https://github.com/sudheervallandas/predict-then-compile/issues) on what you used it for helps prioritize work.
+Contributions are welcome, including small ones. Start with [CONTRIBUTING.md](CONTRIBUTING.md) and the issues labeled [`good first issue`](https://github.com/sudheervallandas/predict-then-compile/labels/good%20first%20issue) or [`help wanted`](https://github.com/sudheervallandas/predict-then-compile/labels/help%20wanted). Please follow the [Code of Conduct](CODE_OF_CONDUCT.md). If you use the library, a short note in [an issue](https://github.com/sudheervallandas/predict-then-compile/issues) on what you used it for helps prioritize work. If you use it at work or in a project, add yourself to [ADOPTERS.md](ADOPTERS.md).
 
 ```bash
 git clone https://github.com/sudheervallandas/predict-then-compile

@@ -1,9 +1,10 @@
 """CLI behaviour: unknown policy name, --speech-act gate, text output, bad flag value."""
 from __future__ import annotations
 
+import io
 import json
 
-from predict_then_compile import __version__
+from predict_then_compile import _BUNDLED_POLICIES, __version__
 
 import pytest
 
@@ -105,6 +106,29 @@ def test_version_flag_prints_version_and_exits_0(capsys):
     assert __version__ in capsys.readouterr().out
 
 
+def test_list_policies_prints_sorted_names_without_a_record(capsys, monkeypatch, tmp_path):
+    monkeypatch.setitem(_BUNDLED_POLICIES, "another-policy", tmp_path / "not-loaded.yaml")
+    with pytest.raises(SystemExit) as excinfo:
+        cli_main(["--list-policies"])
+    assert excinfo.value.code == 0
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == sorted(_BUNDLED_POLICIES)
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize("args", [
+    ["--list-policies", *RECORD],
+    ["--records", "records.json", "--list-policies"],
+])
+def test_list_policies_cannot_silently_skip_compilation(capsys, args):
+    with pytest.raises(SystemExit) as excinfo:
+        cli_main(args)
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert "--list-policies must be used on its own" in captured.err
+    assert captured.out == ""
+
+
 @pytest.mark.parametrize("extra", [[], ["--json"]])
 def test_policy_path_that_is_a_directory_exits_2_with_error_on_stderr(tmp_path, capsys, extra):
     assert cli_main(RECORD + ["--policy", str(tmp_path)] + extra) == 2
@@ -180,10 +204,138 @@ def test_batch_json_parity_and_order(tmp_path, gate_policy_path, capsys, extra):
     assert capsys.readouterr().out == first.out
 
 
+def test_batch_jsonl_matches_json_list_in_input_order(tmp_path, gate_policy_path, capsys):
+    records = [
+        _record(id="first\nline", speech_act="refusal"),
+        _record(risk_severity=5, risk_domains=["Privacy / Confidentiality"]),
+        _record(id=0, risk_domains=[], risk_drivers=None),
+    ]
+    args = ["--records", _write_records(tmp_path, records), "--policy", gate_policy_path]
+    assert cli_main(args) == 0
+    expected = json.loads(capsys.readouterr().out)
+
+    assert cli_main(args + ["--jsonl"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert captured.out.endswith("\n")
+    lines = captured.out.splitlines()
+    # One compact object per line: an id containing a newline stays escaped.
+    assert len(lines) == len(expected)
+    assert all(line.startswith("{") and line.endswith("}") for line in lines)
+    assert [json.loads(line) for line in lines] == expected
+
+
+def test_batch_jsonl_empty_list_writes_no_lines(tmp_path, capsys):
+    assert cli_main(["--records", _write_records(tmp_path, []), "--jsonl"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize("bad", [
+    _record(risk_severity=9),
+    _record(id=float("nan")),
+])
+def test_batch_jsonl_validates_everything_before_printing(tmp_path, capsys, bad):
+    path = _write_records(tmp_path, [_record(), bad])
+    assert cli_main(["--records", path, "--jsonl"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "record 1" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_batch_jsonl_reads_stdin(monkeypatch, capsys):
+    records = [
+        _record(id="allowed"),
+        _record(id="blocked", risk_severity=5, risk_domains=["Privacy / Confidentiality"]),
+    ]
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(records)))
+    assert cli_main(["--records", "-", "--jsonl"]) == 0
+    captured = capsys.readouterr()
+    assert [json.loads(line)["id"] for line in captured.out.splitlines()] == ["allowed", "blocked"]
+
+
+@pytest.mark.parametrize("args, message", [
+    (["--severity", "1", "--domains", NO_HARM], "--jsonl requires --records"),
+    (["--records", "records.json", "--json"], "--jsonl cannot be combined with --json"),
+])
+def test_jsonl_needs_records_and_rejects_json(capsys, args, message):
+    with pytest.raises(SystemExit) as excinfo:
+        cli_main(args + ["--jsonl"])
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert message in captured.err
+
+
+def test_batch_jsonl_module_entry_point(tmp_path):
+    import subprocess
+    import sys
+
+    records = [_record(id="allowed"), _record(
+        id="blocked", risk_severity=5, risk_domains=["Privacy / Confidentiality"],
+    )]
+    path = _write_records(tmp_path, records)
+    cmd = [sys.executable, "-m", "predict_then_compile", "--records", path, "--jsonl"]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    assert result.stderr == ""
+    lines = result.stdout.splitlines()
+    assert [json.loads(line)["id"] for line in lines] == ["allowed", "blocked"]
+    assert [json.loads(line)["intervention"] for line in lines] == ["Proceed", "Abstain / Block"]
+
+
 def test_batch_empty_list_returns_empty_json_list(tmp_path, capsys):
     assert cli_main(["--records", _write_records(tmp_path, [])]) == 0
     captured = capsys.readouterr()
     assert json.loads(captured.out) == []
+    assert captured.err == ""
+
+
+def test_batch_stdin_matches_file_input(tmp_path, monkeypatch, capsys):
+    records = [_record(id="first"), _record(id="second", risk_severity=5)]
+    assert cli_main(["--records", _write_records(tmp_path, records)]) == 0
+    expected = capsys.readouterr()
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(records)))
+    assert cli_main(["--records", "-"]) == 0
+    actual = capsys.readouterr()
+    assert actual.out == expected.out
+    assert actual.err == expected.err == ""
+
+
+@pytest.mark.parametrize("data, message", [
+    ("{broken", "could not read records from stdin"),
+    ('[{"risk_severity": 1, "risk_severity": 5}]', "duplicate key"),
+    ('{"risk_severity": 1}', "JSON list"),
+    ('[{"risk_severity": 9, "risk_domains": [], "risk_drivers": []}]', "record 0"),
+])
+def test_batch_stdin_invalid_input_exits_2_without_output(monkeypatch, capsys, data, message):
+    monkeypatch.setattr("sys.stdin", io.StringIO(data))
+    assert cli_main(["--records", "-"]) == 2
+    captured = capsys.readouterr()
+    assert message in captured.err
+    assert captured.out == ""
+
+
+def test_batch_stdin_read_error_exits_2(monkeypatch, capsys):
+    class UnavailableInput(io.StringIO):
+        def read(self, *args, **kwargs):
+            raise OSError("input unavailable")
+
+    monkeypatch.setattr("sys.stdin", UnavailableInput())
+    assert cli_main(["--records", "-"]) == 2
+    captured = capsys.readouterr()
+    assert "could not read records from stdin: input unavailable" in captured.err
+    assert captured.out == ""
+
+
+def test_batch_explicit_dash_filename_is_still_a_file(tmp_path, monkeypatch, capsys):
+    (tmp_path / "-").write_text(json.dumps([_record(id="file")]), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.stdin", io.StringIO("invalid"))
+    assert cli_main(["--records", "./-"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)[0]["id"] == "file"
     assert captured.err == ""
 
 

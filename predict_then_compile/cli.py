@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from . import __version__, load_bundled_policy
+from . import _BUNDLED_POLICIES, __version__, load_bundled_policy
 from .policy_compiler import PolicyCompiler
 from .policy_loading import load_policy_text
 
@@ -26,13 +26,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument(
+        "--list-policies", action="store_true",
+        help="List bundled policy names in alphabetical order and exit. Use this option alone.",
+    )
+    parser.add_argument(
         "--severity", type=int,
-        help="Risk severity, 1 (minimal) to 5 (critical); required unless --records.",
+        help="Risk severity, 1 (minimal) to 5 (critical); required for a single record.",
     )
     parser.add_argument(
         "--domains",
         nargs="+",
-        help="One or more harm domains, e.g. 'Privacy / Confidentiality'; required unless --records.",
+        help="One or more harm domains, e.g. 'Privacy / Confidentiality'; required for a single record.",
     )
     parser.add_argument("--drivers", nargs="*", help="Zero or more risk drivers.")
     parser.add_argument(
@@ -59,10 +63,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--records",
         metavar="PATH",
-        help="Compile a JSON list of risk records from PATH; always print a JSON list.",
+        help=(
+            "Compile a JSON list of risk records from PATH or '-' for stdin. "
+            "Output is a JSON list, or one object per line with --jsonl."
+        ),
     )
     parser.add_argument("--json", action="store_true", help="Print the result as JSON.")
+    parser.add_argument(
+        "--jsonl", action="store_true",
+        help="With --records, print one compact JSON object per line instead of a JSON list.",
+    )
+    if argv is None:
+        argv = sys.argv[1:]
     args = parser.parse_args(argv)
+    if args.list_policies:
+        if len(argv) != 1:
+            parser.error("--list-policies must be used on its own")
+        print(*sorted(_BUNDLED_POLICIES), sep="\n")
+        parser.exit()
     if args.records is not None:
         conflicting = [
             flag for flag, value in (
@@ -72,7 +90,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ]
         if conflicting:
             parser.error("--records cannot be combined with " + ", ".join(conflicting))
+        if args.jsonl and args.json:
+            parser.error("--jsonl cannot be combined with --json")
     else:
+        if args.jsonl:
+            parser.error("--jsonl requires --records")
         missing = [
             flag for flag, value in (
                 ("--severity", args.severity), ("--domains", args.domains),
@@ -104,15 +126,18 @@ def _record_error(exc: ValueError) -> str:
     return reason + hint + rest
 
 
-def _compile_records(path: Path, compiler: PolicyCompiler) -> list[dict[str, Any]]:
+def _compile_records(path: str, compiler: PolicyCompiler) -> list[dict[str, Any]]:
     # Use the existing duplicate-aware JSON loader: repeated keys can obscure
     # the intended risk just as they can obscure the intended policy.
+    source = "from stdin" if path == "-" else f"file {path!r}"
     try:
-        records = load_policy_text(path.read_text(encoding="utf-8"), json_format=True)
+        text = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
+        records = load_policy_text(text, json_format=True)
     except (OSError, ValueError, RecursionError) as exc:
-        raise ValueError(f"could not read records file {str(path)!r}: {exc}") from exc
+        raise ValueError(f"could not read records {source}: {exc}") from exc
     if not isinstance(records, list):
-        raise ValueError("records file must contain a JSON list of objects")
+        name = "records from stdin" if path == "-" else "records file"
+        raise ValueError(f"{name} must contain a JSON list of objects")
 
     results: list[dict[str, Any]] = []
     required = ("risk_severity", "risk_domains", "risk_drivers")
@@ -177,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
             return audit_main(argv[1:])
         from .policy_diff import main as diff_main
 
-        return diff_main(argv[1:])
+        return diff_main(argv[1:], prog="predict-then-compile diff")
     args = parse_args(argv)
     try:
         compiler = _load_policy(args.policy, strict=not args.no_strict)
@@ -187,13 +212,20 @@ def main(argv: list[str] | None = None) -> int:
     compiler.strict_input = not args.no_strict_input
     if args.records is not None:
         try:
-            results = _compile_records(Path(args.records), compiler)
+            results = _compile_records(args.records, compiler)
             # Finish every decision and serialization before emitting anything.
-            output = json.dumps(results, indent=2, allow_nan=False)
+            if args.jsonl:
+                # One object per line, in input order. Joining the whole batch
+                # first means a record that cannot be serialized prints nothing.
+                output = "\n".join(json.dumps(result, allow_nan=False) for result in results)
+            else:
+                output = json.dumps(results, indent=2, allow_nan=False)
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
-        print(output)
+        if output:
+            # An empty --jsonl batch writes no lines, not a single blank one.
+            print(output)
         return 0
     try:
         result = compiler.compile(args.severity, args.domains, args.drivers, args.speech_act)

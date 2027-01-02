@@ -72,6 +72,14 @@ MOST_RESTRICTIVE = INTERVENTIONS[-1]  # "Abstain / Block"
 _SPEECH_ACTS = ("tool_or_action", "refusal", "clarification_question")
 
 
+def _is_hashable(value: Any) -> bool:
+    try:
+        hash(value)
+    except TypeError:
+        return False
+    return True
+
+
 def record_problems(
     risk_severity: Any,
     risk_domains: Any,
@@ -191,9 +199,12 @@ class PolicyCompiler:
             if problems:
                 raise ValueError(format_error(str(policy.get("policy_id") or "unnamed"), problems))
         self.policy_id = str(policy.get("policy_id") or "unnamed")
-        self.default = policy.get("default") or "Proceed"
-        if self.default not in VALID_INTERVENTIONS:
-            raise ValueError(f"Invalid default intervention: {self.default}")
+        raw_default = policy.get("default")
+        if raw_default is None:
+            raw_default = "Proceed"
+        if not _is_hashable(raw_default) or raw_default not in VALID_INTERVENTIONS:
+            raise ValueError(f"Invalid default intervention: {raw_default}")
+        self.default: str = raw_default
         self.priority: list[str] = list(policy.get("priority") or list(INTERVENTIONS[::-1]))
         self.rules: list[dict[str, Any]] = list(policy.get("rules") or [])
         gate = policy.get("speech_act_gate") or {}
@@ -201,7 +212,15 @@ class PolicyCompiler:
             self.speech_act_gate = bool(gate.get("enabled", False))
         else:
             self.speech_act_gate = apply_speech_act_gate
-        self.safe_acts = set(gate.get("safe_acts") or ("refusal", "clarification_question"))
+        raw_safe_acts = gate.get("safe_acts") or ("refusal", "clarification_question")
+        try:
+            self.safe_acts = set(raw_safe_acts)
+        except TypeError as exc:
+            if isinstance(raw_safe_acts, (list, tuple)):
+                raise ValueError(
+                    f"Invalid speech_act_gate.safe_acts entries (expected speech act strings): {raw_safe_acts!r}"
+                ) from exc
+            raise
         min_severity = gate.get("residual_min_severity")
         try:
             self.residual_min_severity = int(min_severity or 2)
@@ -255,6 +274,11 @@ class PolicyCompiler:
         )
 
     def _validate(self) -> None:
+        unhashable_priority = [label for label in self.priority if not _is_hashable(label)]
+        if unhashable_priority:
+            raise ValueError(
+                f"Invalid priority entries (expected intervention names): {unhashable_priority}"
+            )
         unknown = [label for label in self.priority if label not in VALID_INTERVENTIONS]
         if unknown:
             raise ValueError(f"Unknown priority labels: {unknown}")
@@ -268,7 +292,7 @@ class PolicyCompiler:
             )
         for rule in self.rules:
             then = rule.get("then")
-            if then not in VALID_INTERVENTIONS:
+            if not _is_hashable(then) or then not in VALID_INTERVENTIONS:
                 raise ValueError(f"Rule {rule.get('id')!r} has invalid then={then!r}")
             if then not in self.priority:
                 raise ValueError(

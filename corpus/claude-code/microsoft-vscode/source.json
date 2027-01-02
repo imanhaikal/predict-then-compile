@@ -1,0 +1,6 @@
+{
+  "source_url": "https://github.com/microsoft/vscode/blob/19202fa5a840df09446f3f1804fb5ecf3e6a9d9e/.mcp.json",
+  "license": "MIT",
+  "client": "claude-code",
+  "notes": "Copied verbatim (tab-indented). Uses npm exec stdio launcher; no secrets."
+}

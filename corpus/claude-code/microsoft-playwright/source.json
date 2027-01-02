@@ -1,0 +1,6 @@
+{
+  "source_url": "https://github.com/microsoft/playwright/blob/caf60ae7e953a04aca123fe2a356d2b2d7a81c00/examples/todomvc/.mcp.json",
+  "license": "Apache-2.0",
+  "client": "claude-code",
+  "notes": "Copied verbatim. Uses npx launcher without explicit type field; no secrets."
+}

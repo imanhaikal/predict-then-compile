@@ -187,3 +187,26 @@ from predict_then_compile import PolicyCompiler
 
 compiler = PolicyCompiler.from_file("my-policy.yaml")
 ```
+
+## Editor validation with JSON Schema
+
+A JSON Schema (Draft 2020-12) for policy files is kept at
+[`schemas/predict-then-compile-policy.schema.json`](../schemas/predict-then-compile-policy.schema.json).
+Point an editor that uses the YAML or JSON language server (such as VS Code with the Red Hat YAML extension or JetBrains IDEs) at it using a modeline at the top of a policy file:
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/sudheervallandas/predict-then-compile/main/schemas/predict-then-compile-policy.schema.json
+policy_id: my-policy
+```
+
+For local editing inside a checkout, use a relative path to `schemas/predict-then-compile-policy.schema.json` instead.
+
+Because policy files do not share a unique filename today (examples use names like `my-policy.yaml` and `sample-policy.yaml`), SchemaStore's policy against generic `*.yaml` globs makes a modeline or per-workspace editor association the best route until a distinctive suffix such as `*.ptc.yaml` / `*.ptc.yml` / `*.ptc.json` is adopted.
+
+### Checks that still only run at load time
+
+JSON Schema catches misspelled keys, unknown taxonomy labels, invalid container types, and out-of-range severities while editing. The following checks are still enforced only when the policy is loaded with `PolicyCompiler`:
+
+- Repeated keys in any YAML or JSON mapping (including rules and `speech_act_gate`).
+- Duplicate rule `id` values across the `rules` list.
+- Cross-field priority coverage: every intervention used by `default` or any rule's `then` must appear in `priority`.

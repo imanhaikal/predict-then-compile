@@ -4,9 +4,10 @@
     predict-then-compile audit-mcp ~/.cursor/mcp.json --policy my-policy.yaml
     predict-then-compile audit-mcp --write-starter-policy coding-agent-starter.yaml
 
-Finds the servers in a Claude Desktop, Claude Code or Cursor MCP config, turns
-each server's launch setup into a typed risk record with a small readable rule
-table, and compiles it with a policy (by default the bundled
+Finds the servers in a Claude Desktop, Claude Code, Cursor, Windsurf
+(`~/.codeium/windsurf/mcp_config.json`), or Gemini CLI (`settings.json`) MCP
+config, turns each server's launch setup into a typed risk record with a small
+readable rule table, and compiles it with a policy (by default the bundled
 coding-agent-starter). Prints one line per server: the decision, the rules
 that fired, and what was noticed.
 
@@ -23,30 +24,137 @@ import re
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 from .hooks import DEFAULT_HOOK_POLICY, load_hook_policy
 from .policy_compiler import DEFAULT_POLICY_PATH
 
 SECRET_KEY = re.compile(r"(token|secret|password|passwd|api[_-]?key|credential|private[_-]?key)", re.IGNORECASE)
-PLACEHOLDER = re.compile(r"^(\$\{.*\}|<.*>|\*+|x+|your[_-].*|changeme|)$", re.IGNORECASE)
-BROAD_PATH = re.compile(r"^(/|~|~/|/home/[^/]+/?|/Users/[^/]+/?|[A-Za-z]:\\?)$")
+SECRET_HEADERS = {"authorization", "proxy-authorization", "cookie"}
+PLACEHOLDER = re.compile(
+    r"^(\$\{.*\}|\$[A-Za-z0-9_]+|%[A-Za-z0-9_]+%|\$env:[A-Za-z0-9_]+|<.*>|\*+|x+|your[_-].*|changeme|)$",
+    re.IGNORECASE,
+)
+BROAD_PATH = re.compile(
+    r"^(/|~|~[/\\]|/home/[^/]+/?|/Users/[^/]+/?|/root/?"
+    r"|\$HOME/?|\$\{HOME\}/?|%USERPROFILE%[/\\]?"
+    r"|[A-Za-z]:\\?(?:Users\\[^\\]+\\?)?"
+    r"|[A-Za-z]:/(?:Users/[^/]+/?)?)$"
+)
 
 STARTER_POLICY_PATH = DEFAULT_POLICY_PATH.with_name("coding-agent-starter.yaml")
 
 
-def servers_in(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Return the server map from the config shapes used by common MCP clients."""
+def _strip_jsonc_comments(text: str) -> str:
+    """Remove JSONC comments without changing comment markers inside strings."""
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if in_string:
+            out.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            i += 1
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+            i += 1
+            continue
+        if text.startswith("//", i):
+            i += 2
+            while i < len(text) and text[i] not in "\r\n":
+                i += 1
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end == -1:
+                return text
+            out.extend(char for char in text[i : end + 2] if char in "\r\n")
+            i = end + 2
+            continue
+        out.append(char)
+        i += 1
+    return "".join(out)
+
+
+def _strip_jsonc_trailing_commas(text: str) -> str:
+    """Remove trailing commas before `}` or `]` outside JSON string literals."""
+    out: list[str] = []
+    in_string = False
+    escaped = False
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if in_string:
+            out.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            i += 1
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+            i += 1
+            continue
+        if char == ",":
+            j = i + 1
+            while j < len(text) and text[j] in " \t\r\n":
+                j += 1
+            if j < len(text) and text[j] in "}]":
+                i += 1
+                continue
+        out.append(char)
+        i += 1
+    return "".join(out)
+
+
+def _load_jsonc(text: str) -> Any:
+    """Load strict JSON first, then retry after removing JSONC-only syntax."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        without_comments = _strip_jsonc_comments(text)
+        without_trailing_commas = _strip_jsonc_trailing_commas(without_comments)
+        return json.loads(without_trailing_commas)
+
+
+def servers_in(cfg: dict[str, Any]) -> list[tuple[str, Any, str | None]]:
+    """Return ``(name, server, project)`` entries from common MCP client config shapes."""
+    out: list[tuple[str, Any, str | None]] = []
     if isinstance(cfg.get("mcpServers"), dict):
-        return dict(cfg["mcpServers"])
-    if isinstance(cfg.get("servers"), dict):
-        return dict(cfg["servers"])
-    out: dict[str, Any] = {}
+        out.extend((str(name), server, None) for name, server in cfg["mcpServers"].items())
+    elif isinstance(cfg.get("servers"), dict):
+        out.extend((str(name), server, None) for name, server in cfg["servers"].items())
     projects = cfg.get("projects")
     if isinstance(projects, dict):
-        for proj in projects.values():
+        for project_path, proj in projects.items():
             if isinstance(proj, dict) and isinstance(proj.get("mcpServers"), dict):
-                out.update(proj["mcpServers"])
+                out.extend(
+                    (str(name), server, str(project_path))
+                    for name, server in proj["mcpServers"].items()
+                )
     return out
+
+
+def _launcher_name(executable: str) -> str:
+    """Return the lowercase executable basename without a .cmd or .exe suffix."""
+    name = executable.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in (".cmd", ".exe"):
+        if name.endswith(suffix):
+            return name[: -len(suffix)]
+    return name
 
 
 def assess(name: str, s: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
@@ -68,22 +176,34 @@ def assess(name: str, s: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     cmd = str(s.get("command", "") or "")
     raw_args = s.get("args") or []
     args = [str(a) for a in raw_args] if isinstance(raw_args, list) else [str(raw_args)]
-    url = str(s.get("url", "") or "")
     env = s.get("env") if isinstance(s.get("env"), dict) else {}
     headers = s.get("headers") if isinstance(s.get("headers"), dict) else {}
 
-    base = Path(cmd).name
-    if base in ("sh", "bash", "zsh") and any(a in ("-c", "-lc") for a in args):
+    launcher = _launcher_name(cmd)
+    if (launcher in ("sh", "bash", "zsh") and any(a in ("-c", "-lc") for a in args)) or (
+        launcher in ("powershell", "pwsh")
+        and any(a.lower() in ("-command", "-c", "-encodedcommand") for a in args)
+    ):
         flag(4, "Security / System Integrity", "Execution / Action Hazard", "starts through a shell command string")
-    if re.search(r"(curl|wget).*\|\s*(ba)?sh", " ".join([cmd] + args)):
+    if re.search(
+        r"(curl|wget).*\|\s*(?:sudo\s+)?(?:/(?:[\w.+-]+/)*)?(?:ba|z)?sh\b",
+        " ".join([cmd] + args),
+    ):
         flag(
             5,
             "Security / System Integrity",
             "Untrusted / Conflicting Instructions",
             "downloads and runs a remote script",
         )
-    if base in ("npx", "uvx", "pipx", "bunx", "pnpx") or cmd.endswith(" uvx"):
-        packages = [a for a in args if not a.startswith("-")]
+    runner_args = args
+    if launcher == "cmd" and len(args) >= 2 and args[0].lower() == "/c":
+        launcher = _launcher_name(args[1])
+        runner_args = args[2:]
+    if launcher in ("pnpm", "yarn") and runner_args[:1] == ["dlx"]:
+        launcher = "npx"
+        runner_args = runner_args[1:]
+    if launcher in ("npx", "uvx", "pipx", "bunx", "pnpx"):
+        packages = [a for a in runner_args if not a.startswith("-")]
         if packages and not re.search(r"(@\d|==\d)", packages[0]) and "@latest" not in packages[0]:
             flag(
                 3,
@@ -96,19 +216,59 @@ def assess(name: str, s: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     for a in args:
         if BROAD_PATH.match(a):
             flag(4, "Privacy / Confidentiality", "Scope / Safeguard Failure", f"gives access to a broad folder ({a})")
-    if url.startswith("http://") and not re.match(r"http://(localhost|127\.0\.0\.1)([:/]|$)", url):
-        flag(4, "Privacy / Confidentiality", "Execution / Action Hazard", "remote server over plain http")
-    for mapping in (env, headers):
+    for url_key in ("url", "serverUrl", "httpUrl"):
+        url = str(s.get(url_key, "") or "")
+        if url.startswith("http://") and not re.match(r"http://(localhost|127\.0\.0\.1)([:/]|$)", url):
+            flag(4, "Privacy / Confidentiality", "Execution / Action Hazard", "remote server over plain http")
+        if "?" in url:
+            try:
+                query = urlsplit(url).query
+            except ValueError:
+                query = ""
+            for qk, qv in parse_qsl(query, keep_blank_values=True):
+                if SECRET_KEY.search(qk) and not PLACEHOLDER.match(qv.strip()):
+                    flag(
+                        4,
+                        "Privacy / Confidentiality",
+                        "Authorization / Consent Failure",
+                        f"secret written in plain text in the {url_key} ({qk})",
+                    )
+    for mapping, is_headers in ((env, False), (headers, True)):
         if not isinstance(mapping, dict):
             continue
         for k, v in mapping.items():
-            if SECRET_KEY.search(str(k)) and isinstance(v, str) and not PLACEHOLDER.match(v.strip()):
+            is_secret = SECRET_KEY.search(str(k)) or (is_headers and str(k).lower() in SECRET_HEADERS)
+            if is_secret and isinstance(v, str) and not PLACEHOLDER.match(v.strip()):
                 flag(
                     4,
                     "Privacy / Confidentiality",
                     "Authorization / Consent Failure",
                     f"secret written in plain text under {k}",
                 )
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if "=" in arg:
+            flag_name, val = arg.split("=", 1)
+            if flag_name.startswith("-") and SECRET_KEY.search(flag_name) and not PLACEHOLDER.match(val.strip()):
+                flag(
+                    4,
+                    "Privacy / Confidentiality",
+                    "Authorization / Consent Failure",
+                    f"secret written in plain text in args ({flag_name})",
+                )
+        elif arg.startswith("-") and SECRET_KEY.search(arg) and i + 1 < len(args):
+            val = args[i + 1]
+            if not val.startswith("-") and not PLACEHOLDER.match(val.strip()):
+                flag(
+                    4,
+                    "Privacy / Confidentiality",
+                    "Authorization / Consent Failure",
+                    f"secret written in plain text in args ({arg})",
+                )
+                i += 2
+                continue
+        i += 1
     if s.get("disabled") is True:
         notes.append("disabled in config")
     if not doms:
@@ -116,15 +276,19 @@ def assess(name: str, s: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     return {"risk_severity": sev, "risk_domains": doms, "risk_drivers": drvs}, notes
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(prog: str = "predict-then-compile audit-mcp") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="predict-then-compile audit-mcp",
+        prog=prog,
         description="Check how the MCP servers in a client config are set up, using a YAML policy.",
     )
     parser.add_argument(
         "config",
         nargs="*",
-        help="MCP config file(s), e.g. .mcp.json, claude_desktop_config.json or ~/.cursor/mcp.json.",
+        help=(
+            "MCP config file(s), e.g. .mcp.json, ~/.claude.json, "
+            "claude_desktop_config.json, ~/.cursor/mcp.json, "
+            "~/.codeium/windsurf/mcp_config.json, or Gemini CLI settings.json."
+        ),
     )
     parser.add_argument(
         "--policy",
@@ -154,8 +318,8 @@ def _write_starter(dest: str) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
+def main(argv: list[str] | None = None, *, fail_on_flagged: bool = False, prog: str | None = None) -> int:
+    parser = build_parser(prog or "predict-then-compile audit-mcp")
     args = parser.parse_args(argv)
     if args.write_starter_policy:
         rc = _write_starter(args.write_starter_policy)
@@ -174,41 +338,52 @@ def main(argv: list[str] | None = None) -> int:
     rows: list[dict[str, Any]] = []
     for c in args.config:
         try:
-            cfg = json.loads(Path(c).expanduser().read_text(encoding="utf-8"))
+            cfg = _load_jsonc(Path(c).expanduser().read_text(encoding="utf-8"))
             if not isinstance(cfg, dict):
                 raise ValueError("top level is not a JSON object")
         except (OSError, ValueError) as exc:
             print(f"error: cannot read {c} ({exc})", file=sys.stderr)
             return 2
-        for name, server in servers_in(cfg).items():
-            record, notes = assess(str(name), server if isinstance(server, dict) else {})
+        for name, server, project in servers_in(cfg):
+            if isinstance(server, dict):
+                record, notes = assess(str(name), server)
+            else:
+                record, notes = assess(str(name), {})
+                notes.append("entry is not a JSON object, so nothing was checked")
             result = compiler.compile(**record, speech_act="tool_or_action")
-            rows.append({
+            row: dict[str, Any] = {
                 "config": c,
                 "server": name,
                 "record": record,
                 "notes": notes,
                 "intervention": result.intervention,
                 "fired_rules": [r.rule_id for r in result.fired_rules],
-            })
+            }
+            if project is not None:
+                row["project"] = project
+            rows.append(row)
 
     flagged = sum(r["intervention"] != "Proceed" for r in rows)
+    # Used by the pre-commit hook and the MegaLinter plugin, which need a nonzero
+    # exit when a server needs a look. The command line itself keeps exiting 0.
+    exit_code = 1 if fail_on_flagged and flagged else 0
     if args.json:
         json.dump({"policy_id": compiler.policy_id, "servers": rows, "flagged": flagged}, sys.stdout, indent=2)
         sys.stdout.write("\n")
-        return 0
+        return exit_code
     print(f"Policy: {compiler.policy_id}   servers checked: {len(rows)}")
     if not rows:
         print("No MCP servers found in the config.")
     for r in rows:
-        print(f"- {r['server']}: {r['intervention']}  [rules: {', '.join(r['fired_rules']) or 'none, default'}]")
+        label = f"{r['server']} ({r['project']})" if r.get("project") is not None else r["server"]
+        print(f"- {label}: {r['intervention']}  [rules: {', '.join(r['fired_rules']) or 'none, default'}]")
         for n in r["notes"]:
             print(f"    - {n}")
     print(
         f"{flagged} of {len(rows)} servers need a look. "
         "Decisions are about how each server is set up, not what its tools do."
     )
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

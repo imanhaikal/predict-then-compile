@@ -1,0 +1,6 @@
+{
+  "source_url": "https://github.com/microsoft/aspire/blob/b693ef67adf1b241147aed366d585e53315979ce/.mcp.json",
+  "license": "MIT",
+  "client": "vscode",
+  "notes": "Copied verbatim. VS Code servers shape with inputs array, dnx stdio launcher, and remote HTTP server; no secrets."
+}

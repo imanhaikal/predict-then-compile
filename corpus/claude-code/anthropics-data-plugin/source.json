@@ -1,0 +1,6 @@
+{
+  "source_url": "https://github.com/anthropics/knowledge-work-plugins/blob/cda82fc853026cda5cfac488ea6d931cf5c89859/data/.mcp.json",
+  "license": "Apache-2.0",
+  "client": "claude-code",
+  "notes": "Copied verbatim. Multiple remote HTTP MCP servers including blank placeholder url values; no secrets."
+}

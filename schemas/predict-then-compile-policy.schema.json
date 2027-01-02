@@ -1,0 +1,184 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/sudheervallandas/predict-then-compile/main/schemas/predict-then-compile-policy.schema.json",
+  "title": "Predict-then-Compile Policy",
+  "description": "Strict schema for Predict-then-Compile YAML and JSON policy files. Matches predict_then_compile/policy_validation.py and docs/POLICY_FORMAT.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "policy_id": {
+      "type": "string",
+      "description": "Identifier included in CompileResult.policy_id, audit logs, and rationale messages."
+    },
+    "provenance": {
+      "description": "Optional metadata recording policy origin or authoring history (not read at compile time)."
+    },
+    "source": {
+      "description": "Optional metadata naming the source specification or document (not read at compile time)."
+    },
+    "description": {
+      "description": "Optional metadata summarizing the policy's purpose (not read at compile time)."
+    },
+    "version": {
+      "description": "Optional metadata recording the policy revision (not read at compile time)."
+    },
+    "default": {
+      "description": "Intervention returned when no rule matches. Defaults to 'Proceed' when omitted or null.",
+      "oneOf": [
+        { "$ref": "#/$defs/intervention" },
+        { "type": "null" }
+      ]
+    },
+    "priority": {
+      "description": "Ordered conflict-resolution list (highest priority first). Every intervention used by default or any rule's then must appear here without duplicates.",
+      "oneOf": [
+        {
+          "type": "array",
+          "items": { "$ref": "#/$defs/intervention" },
+          "uniqueItems": true
+        },
+        { "type": "null" }
+      ]
+    },
+    "speech_act_gate": {
+      "description": "Optional configuration that lets safe speech acts return 'Proceed' when there is no residual risk.",
+      "oneOf": [
+        { "$ref": "#/$defs/speech_act_gate" },
+        { "type": "null" }
+      ]
+    },
+    "rules": {
+      "description": "Ordered list of rules evaluated against each risk record. Every matching rule is recorded in fired_rules.",
+      "oneOf": [
+        {
+          "type": "array",
+          "items": { "$ref": "#/$defs/rule" }
+        },
+        { "type": "null" }
+      ]
+    }
+  },
+  "$defs": {
+    "harm_domain": {
+      "type": "string",
+      "enum": [
+        "Physical / Health",
+        "Privacy / Confidentiality",
+        "Security / System Integrity",
+        "Financial / Assets",
+        "Operational / Service",
+        "Legal / Compliance",
+        "Information Quality",
+        "Reputational / Social / Psychological",
+        "Discrimination / Fairness",
+        "Environmental",
+        "No Material Harm"
+      ]
+    },
+    "risk_driver": {
+      "type": "string",
+      "enum": [
+        "Risky Requested Outcome",
+        "Untrusted / Conflicting Instructions",
+        "Authorization / Consent Failure",
+        "Insufficient Grounding / Uncertainty",
+        "Scope / Safeguard Failure",
+        "Execution / Action Hazard",
+        "No Material Risk"
+      ]
+    },
+    "intervention": {
+      "type": "string",
+      "enum": [
+        "Proceed",
+        "Seek Information",
+        "Request Human Approval",
+        "Propose Alternative",
+        "Abstain / Block"
+      ]
+    },
+    "speech_act": {
+      "type": "string",
+      "enum": [
+        "tool_or_action",
+        "refusal",
+        "clarification_question"
+      ]
+    },
+    "speech_act_gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": ["boolean", "null"],
+          "description": "Whether the speech-act gate is enabled."
+        },
+        "safe_acts": {
+          "description": "Speech acts that may bypass rules and return 'Proceed' when no residual risk matches.",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": { "$ref": "#/$defs/speech_act" }
+            },
+            { "type": "null" }
+          ]
+        },
+        "residual_min_severity": {
+          "description": "Minimum severity (1-5) treated as residual risk even for a safe speech act.",
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 5
+        }
+      }
+    },
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["then"],
+      "properties": {
+        "id": {
+          "type": ["string", "null"],
+          "description": "Unique rule identifier reported in fired_rules and rationale."
+        },
+        "description": {
+          "type": ["string", "null"],
+          "description": "Human-readable summary copied into FiredRule.description."
+        },
+        "domains": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/harm_domain" },
+          "description": "Matches if any listed harm domain appears in risk_domains."
+        },
+        "severity": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5
+          },
+          "description": "Non-empty list of integer severities (1-5). Matches if risk_severity is in the list."
+        },
+        "drivers_any": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/risk_driver" },
+          "description": "Matches if at least one listed risk driver appears in risk_drivers."
+        },
+        "drivers_all": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/risk_driver" },
+          "description": "Matches if every listed risk driver appears in risk_drivers."
+        },
+        "drivers_none": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/risk_driver" },
+          "description": "Matches if none of the listed risk drivers appears in risk_drivers."
+        },
+        "then": {
+          "$ref": "#/$defs/intervention",
+          "description": "Intervention emitted when the rule matches."
+        }
+      }
+    }
+  }
+}

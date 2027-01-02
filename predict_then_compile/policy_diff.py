@@ -44,19 +44,25 @@ def _strict_policy(name_or_path: str | Path, side: str) -> PolicyCompiler:
         raise ValueError(f"{side} policy {str(name_or_path)!r}: {exc}") from exc
 
 
-def policy_diff(old: str | Path, new: str | Path) -> dict[str, Any]:
+def policy_diff(
+    old: str | Path,
+    new: str | Path,
+    examples: int = _EXAMPLES_PER_DIRECTION,
+) -> dict[str, Any]:
     """Strictly load and compare two policy names or YAML/JSON file paths.
 
     Only final intervention changes are counted, not differences in explanations
     or rules fired. Strictness is measured on the common intervention taxonomy
     order, rather than the individual policies' conflict-resolution priorities.
     """
+    if examples < 0:
+        raise ValueError("examples must be 0 or greater")
     old_policy = _strict_policy(old, "old")
     new_policy = _strict_policy(new, "new")
     compared = 0
     totals = {"stricter": 0, "looser": 0}
     transitions: dict[tuple[str, str], int] = {}
-    examples: dict[str, list[dict[str, Any]]] = {"stricter": [], "looser": []}
+    sample_examples: dict[str, list[dict[str, Any]]] = {"stricter": [], "looser": []}
 
     for severity, domains, drivers, act in risk_grid():
         before = old_policy.compile(severity, domains, drivers, act).intervention
@@ -68,8 +74,8 @@ def policy_diff(old: str | Path, new: str | Path) -> dict[str, Any]:
         totals[direction] += 1
         transition = (before, after)
         transitions[transition] = transitions.get(transition, 0) + 1
-        if len(examples[direction]) < _EXAMPLES_PER_DIRECTION:
-            examples[direction].append({
+        if len(sample_examples[direction]) < examples:
+            sample_examples[direction].append({
                 "risk_severity": severity,
                 "risk_domains": list(domains),
                 "risk_drivers": list(drivers),
@@ -98,21 +104,43 @@ def policy_diff(old: str | Path, new: str | Path) -> dict[str, Any]:
                 _RANK[item[0][0]], _RANK[item[0][1]]
             ))
         ],
-        "examples": examples["stricter"] + examples["looser"],
+        "examples": sample_examples["stricter"] + sample_examples["looser"],
     }
 
 
-def main(argv: list[str] | None = None) -> int:
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be 0 or greater")
+    return parsed
+
+
+def main(argv: list[str] | None = None, *, prog: str = "predict-then-compile-diff") -> int:
     parser = argparse.ArgumentParser(
-        prog="predict-then-compile-diff",
+        prog=prog,
         description="Compare policy decisions across a fixed, data-free risk grid.",
     )
     parser.add_argument("old", help="Old bundled policy name or YAML/JSON file path.")
     parser.add_argument("new", help="New bundled policy name or YAML/JSON file path.")
     parser.add_argument("--json", action="store_true", help="Print the report as JSON.")
+    parser.add_argument(
+        "--examples",
+        type=_non_negative_int,
+        default=_EXAMPLES_PER_DIRECTION,
+        metavar="N",
+        help="Show at most N example records per direction (default: 5; 0 hides examples).",
+    )
+    parser.add_argument(
+        "--fail-on-looser",
+        action="store_true",
+        help="Exit with status 1 if any decision becomes looser.",
+    )
     args = parser.parse_args(argv)
     try:
-        result = policy_diff(args.old, args.new)
+        result = policy_diff(args.old, args.new, examples=args.examples)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -135,9 +163,11 @@ def main(argv: list[str] | None = None) -> int:
                     f"{transition['count']:,} ({transition['direction']})"
                 )
         if result["examples"]:
-            print("Examples (up to five per direction):")
+            print(f"Examples (up to {args.examples} per direction):")
             for example in result["examples"]:
                 print("  " + json.dumps(example, ensure_ascii=False))
+    if args.fail_on_looser and result["looser"] > 0:
+        return 1
     return 0
 
 

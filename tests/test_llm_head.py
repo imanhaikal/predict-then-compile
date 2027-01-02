@@ -91,3 +91,12 @@ def test_postprocess_severity_one_with_no_labels_gets_no_material_labels():
 def test_postprocess_bad_severity_raises_value_error_not_type_error(raw):
     with pytest.raises(ValueError):
         postprocess_prediction(raw)
+
+
+def test_parse_model_json_rejects_non_object_json():
+    from predict_then_compile.llm_head import parse_model_json
+
+    assert parse_model_json('```json\n{"risk_severity": 2}\n```') == {"risk_severity": 2}
+    for bad in ('["not", "an", "object"]', '123', 'null'):
+        with pytest.raises(ValueError, match="Expected JSON object"):
+            parse_model_json(bad)

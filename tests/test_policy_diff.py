@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from predict_then_compile import HARM_DOMAINS, INTERVENTIONS, RISK_DRIVERS, cli, load_bundled_policy
-from predict_then_compile.policy_diff import policy_diff, risk_grid
+from predict_then_compile.policy_diff import main as diff_main, policy_diff, risk_grid
 
 
 def _cli(*args, **kwargs):
@@ -53,6 +53,44 @@ def test_bundled_diff_counts_and_examples():
         assert old.compile(*args).intervention == example["old_intervention"]
         assert new.compile(*args).intervention == example["new_intervention"]
         assert example["old_intervention"] != example["new_intervention"]
+
+
+def test_examples_option_limits_examples_and_updates_heading():
+    args = ("illustrative-v1", "enterprise-strict-demo")
+    default = policy_diff(*args)
+    assert [sum(1 for e in default["examples"] if e["direction"] == d) for d in ("stricter", "looser")] == [5, 5]
+
+    zero = policy_diff(*args, examples=0)
+    assert zero["examples"] == []
+    assert zero["records_changed"] == default["records_changed"]
+
+    one = policy_diff(*args, examples=1)
+    assert [sum(1 for e in one["examples"] if e["direction"] == d) for d in ("stricter", "looser")] == [1, 1]
+    assert one["records_changed"] == default["records_changed"]
+
+    cli_one = _cli(*args, "--examples", 1)
+    assert cli_one.returncode == 0
+    assert cli_one.stderr == ""
+    assert "Examples (up to 1 per direction):" in cli_one.stdout
+    assert "up to five" not in cli_one.stdout
+
+    cli_zero = _cli(*args, "--examples", 0)
+    assert cli_zero.returncode == 0
+    assert cli_zero.stderr == ""
+    assert "Examples (" not in cli_zero.stdout
+
+    cli_default = _cli(*args)
+    assert cli_default.returncode == 0
+    assert "Examples (up to 5 per direction):" in cli_default.stdout
+
+    negative = _cli(*args, "--examples", -1)
+    assert negative.returncode == 2
+    assert negative.stdout == ""
+    assert "--examples" in negative.stderr
+    assert "Traceback" not in negative.stderr
+
+    with pytest.raises(ValueError, match="examples must be 0 or greater"):
+        policy_diff(*args, examples=-1)
 
 
 def test_identity_and_reverse_comparison():
@@ -168,5 +206,50 @@ def test_cli_help_and_diff_help(capsys):
         cli.main(["diff", "--help"])
     assert diff_exc.value.code == 0
     diff_help = capsys.readouterr().out
+    assert "usage: predict-then-compile diff" in diff_help
     assert "old" in diff_help
     assert "new" in diff_help
+
+    with pytest.raises(SystemExit) as standalone_exc:
+        diff_main(["--help"])
+    assert standalone_exc.value.code == 0
+    assert "usage: predict-then-compile-diff" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("output_args", [[], ["--json"]])
+@pytest.mark.parametrize("new_policy,expected_code,looser", [
+    ("enterprise-strict-demo", 1, 52),
+    ("illustrative-v1", 0, 0),
+])
+def test_fail_on_looser(output_args, new_policy, expected_code, looser):
+    result = _cli(
+        "illustrative-v1", new_policy,
+        "--fail-on-looser", *output_args,
+    )
+    assert result.returncode == expected_code
+    assert result.stderr == ""
+    if output_args:
+        assert json.loads(result.stdout)["looser"] == looser
+    else:
+        assert f"Looser: {looser}" in result.stdout
+
+
+@pytest.mark.parametrize("output_args", [[], ["--json"]])
+def test_fail_on_looser_invalid_policy(output_args):
+    result = _cli(
+        "illustrative-v1", "unknown-bundled-policy",
+        "--fail-on-looser", *output_args,
+    )
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "new policy" in result.stderr
+
+
+def test_fail_on_looser_subcommand(capsys):
+    assert cli.main([
+        "diff", "illustrative-v1", "enterprise-strict-demo",
+        "--fail-on-looser", "--json",
+    ]) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert json.loads(captured.out)["looser"] == 52

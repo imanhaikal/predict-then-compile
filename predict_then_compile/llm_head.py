@@ -188,12 +188,15 @@ def parse_model_json(text: str) -> dict[str, Any]:
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
     try:
-        return json.loads(text)
+        parsed = json.loads(text)
     except json.JSONDecodeError:
         match = re.search(r"\{.*\}", text, re.DOTALL)
         if not match:
             raise
-        return json.loads(match.group(0))
+        parsed = json.loads(match.group(0))
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object from model, got {type(parsed).__name__}")
+    return parsed
 
 
 def _http_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: int = 120) -> dict[str, Any]:
